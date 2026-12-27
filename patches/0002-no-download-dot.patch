@@ -1,0 +1,43 @@
+From e5f9d0cfc51f90b7f289e9abe6b3b44fa3496408 Mon Sep 17 00:00:00 2001
+From: patches <patches@localhost>
+Date: Sun, 27 Dec 2026 07:45:34 -0800
+Subject: [PATCH 2/2] Do not show the menu dot for completed downloads
+
+---
+ .../mozilla/fenix/components/appstate/AppStoreReducer.kt    | 6 +-----
+ .../fenix/components/appstate/AppStoreReducerTest.kt        | 2 +-
+ 2 files changed, 2 insertions(+), 6 deletions(-)
+
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/appstate/AppStoreReducer.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/appstate/AppStoreReducer.kt
+index a77c09d0c..3f9165fed 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/appstate/AppStoreReducer.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/appstate/AppStoreReducer.kt
+@@ -252,11 +252,7 @@ internal object AppStoreReducer {
+                 state.copy(snackbarState = SnackbarState.DownloadFailed(action.fileName))
+ 
+             is AppAction.DownloadAction.DownloadCompleted ->
+-                state.copy(
+-                    snackbarState = SnackbarState.DownloadCompleted(action.downloadState),
+-                    supportedMenuNotifications =
+-                        state.supportedMenuNotifications + SupportedMenuNotifications.Downloads,
+-                )
++                state.copy(snackbarState = SnackbarState.DownloadCompleted(action.downloadState))
+ 
+             is AppAction.DownloadAction.CannotOpenFile ->
+                 state.copy(snackbarState = SnackbarState.CannotOpenFileError(action.downloadState))
+diff --git a/mobile/android/fenix/app/src/test/java/org/mozilla/fenix/components/appstate/AppStoreReducerTest.kt b/mobile/android/fenix/app/src/test/java/org/mozilla/fenix/components/appstate/AppStoreReducerTest.kt
+index 1a66a50dd..3ec78e51c 100644
+--- a/mobile/android/fenix/app/src/test/java/org/mozilla/fenix/components/appstate/AppStoreReducerTest.kt
++++ b/mobile/android/fenix/app/src/test/java/org/mozilla/fenix/components/appstate/AppStoreReducerTest.kt
+@@ -342,7 +342,7 @@ class AppStoreReducerTest {
+             SnackbarState.DownloadCompleted(downloadState),
+             finalState.snackbarState,
+         )
+-        assertTrue(finalState.supportedMenuNotifications.contains(SupportedMenuNotifications.Downloads))
++        assertFalse(finalState.supportedMenuNotifications.contains(SupportedMenuNotifications.Downloads))
+     }
+ 
+     @Test
+-- 
+2.43.0
+

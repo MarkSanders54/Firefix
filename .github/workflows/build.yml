@@ -1,0 +1,164 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 5 * * *" # Daily check for a new Firefox release.
+  push:
+    branches: [main]
+    paths: ["patches/**", "scripts/**", "branding/**", "config.env", ".github/workflows/build.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      version: ${{ steps.find.outputs.version }}
+      build: ${{ steps.find.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(./scripts/latest-tag.sh)"
+          [ -n "$tag" ]
+          version="$(sed -E 's/^FIREFOX(-ANDROID)?_(.*)_RELEASE$/\2/; s/_/./g' <<<"$tag")"
+          build=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ] &&
+             gh release list --limit 100 --json tagName --jq '.[].tagName' | grep -qE "^v${version//./\\.}-"; then
+            build=false
+          fi
+          printf 'tag=%s\nversion=%s\nbuild=%s\n' "$tag" "$version" "$build" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Download Firefox source
+        run: git clone --quiet --depth 1 --branch "$TAG" https://github.com/mozilla-firefox/firefox.git "$RUNNER_TEMP/firefox"
+
+      - name: Apply changes
+        run: ./scripts/prepare.sh "$RUNNER_TEMP/firefox"
+
+      - name: Install build tools
+        working-directory: ${{ runner.temp }}/firefox
+        run: |
+          ./mach --no-interactive bootstrap --application-choice mobile_android_artifact_mode --no-system-changes --no-agentic-tools
+          cat >> mozconfig <<'EOF'
+          ac_add_options --enable-bootstrap
+          ac_add_options --target=aarch64
+          EOF
+          cat mozconfig
+
+      - name: Build
+        working-directory: ${{ runner.temp }}/firefox
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx8g -Dorg.gradle.workers.max=2
+        run: |
+          MOZ_BUILD_DATE="$(date -u +%Y%m%d%H%M%S)"
+          export MOZ_BUILD_DATE
+          ./mach build
+          ./mach gradle fenix:assembleRelease -PdisableDebugSigning -PversionName="$VERSION"
+
+      - name: Collect the unsigned APK
+        run: |
+          mkdir -p out
+          apk="$(find "$RUNNER_TEMP/firefox" -path '*fenix/app/outputs/apk/release/*arm64-v8a*.apk' | head -1)"
+          test -n "$apk"
+          unzip -l "$apk" | grep 'lib/arm64-v8a/libxul.so'
+          cp "$apk" out/unsigned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-apk
+          path: out/unsigned.apk
+          retention-days: 7
+
+  # Separate job, so the signing key is never present while the build runs.
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      HAS_KEY: ${{ secrets.SIGNING_KEY != '' }}
+    steps:
+      - if: env.HAS_KEY != 'true'
+        run: echo "::warning::The build worked, but SIGNING_KEY is not set, so no installable APK was published."
+      - if: env.HAS_KEY == 'true'
+        uses: actions/checkout@v4
+      - if: env.HAS_KEY == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-apk
+      - name: Sign and publish
+        if: env.HAS_KEY == 'true'
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source config.env
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -1)"
+          key="$RUNNER_TEMP/key.p12"
+          tr -d '[:space:]' <<<"$SIGNING_KEY" | base64 -d > "$key"
+          apk="$(tr -cd 'A-Za-z0-9' <<<"$APP_NAME")-$VERSION-arm64.apk"
+          "$tools/zipalign" -f -p 4 unsigned.apk "$apk"
+          # The secret is the key file itself; its password adds no protection.
+          "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-pass pass:android "$apk"
+          rm -f "$key"
+          "$tools/apksigner" verify --print-certs "$apk"
+          "$tools/aapt2" dump badging "$apk" | grep -E "^package|application-label:"
+          gh release create "v$VERSION-$GITHUB_RUN_NUMBER" "$apk" --target "$GITHUB_SHA" \
+            --title "$APP_NAME $VERSION" \
+            --notes "Built from Mozilla's $TAG with the patches in this repository. Not an official Mozilla build."
+          # A commit per release also stops GitHub pausing the daily check, which it does after 60 quiet days.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "$VERSION" > LAST_BUILT
+          git add LAST_BUILT
+          git diff --cached --quiet || { git commit -qm "Built $VERSION"; git pull -q --rebase; git push -q; }
+
+  report-failure:
+    needs: [check, build, publish]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          title="Update to Firefox $VERSION failed"
+          gh issue list --state open --json title --jq '.[].title' | grep -qxF "$title" ||
+            gh issue create --title "$title" --body "Your installed browser is missing this update's security fixes until the build is repaired. Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

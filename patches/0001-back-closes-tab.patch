@@ -1,0 +1,160 @@
+From 364ea8208ae0783be94c417a861dd9b8cf812270 Mon Sep 17 00:00:00 2001
+From: patches <patches@localhost>
+Date: Sun, 27 Dec 2026 07:45:33 -0800
+Subject: [PATCH 1/2] Close the current tab when back has no history left
+
+---
+ .../fenix/browser/BaseBrowserFragment.kt      | 25 +++++++++-
+ .../mozilla/fenix/browser/CloseTabOnBack.kt   | 49 +++++++++++++++++++
+ .../fenix/browser/CloseTabOnBackTest.kt       | 40 +++++++++++++++
+ 3 files changed, 113 insertions(+), 1 deletion(-)
+ create mode 100644 mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/CloseTabOnBack.kt
+ create mode 100644 mobile/android/fenix/app/src/test/java/org/mozilla/fenix/browser/CloseTabOnBackTest.kt
+
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt
+index 96b3c8c84..0eef9eb77 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt
+@@ -220,6 +220,7 @@ import org.mozilla.fenix.downloads.DownloadService
+ import org.mozilla.fenix.downloads.RenameAndChangeLocationDialogFragment
+ import org.mozilla.fenix.downloads.dialog.createDownloadAppDialog
+ import org.mozilla.fenix.ext.accessibilityManager
++import org.mozilla.fenix.ext.actualInactiveTabs
+ import org.mozilla.fenix.ext.breadcrumb
+ import org.mozilla.fenix.ext.components
+ import org.mozilla.fenix.ext.getBottomToolbarHeight
+@@ -2243,7 +2244,29 @@ abstract class BaseBrowserFragment :
+             fullScreenFeature.onBackPressed() ||
+             promptsFeature.onBackPressed() ||
+             sessionFeature.onBackPressed() ||
+-            lastTabFeature.onBackPressed()
++            lastTabFeature.onBackPressed() ||
++            closeCurrentTabOnBack()
++    }
++
++    /** Closes the current tab once back has nowhere else to go, leaving the app only if it was the last tab. */
++    private fun closeCurrentTabOnBack(): Boolean {
++        if (customTabSessionId != null) return false
++
++        val state = requireComponents.core.store.state
++        val inactiveTabIds = state.actualInactiveTabs(requireComponents.settings).map { it.id }.toSet()
++        val removeTab = requireComponents.useCases.tabsUseCases.removeTab
++
++        when (val result = state.closeTabOnBack(inactiveTabIds)) {
++            is CloseTabOnBack.NotHandled -> return false
++            is CloseTabOnBack.ShowNextTab -> removeTab(result.tabId, result.excludedFallbackTabIds)
++            is CloseTabOnBack.ShowHome ->
++                findNavController().navigate(NavGraphDirections.actionGlobalHome(sessionToDelete = result.tabId))
++            is CloseTabOnBack.ExitApp -> {
++                requireActivity().finish()
++                removeTab(result.tabId)
++            }
++        }
++        return true
+     }
+ 
+     @CallSuper
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/CloseTabOnBack.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/CloseTabOnBack.kt
+new file mode 100644
+index 000000000..7e16866dd
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/CloseTabOnBack.kt
+@@ -0,0 +1,49 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.browser
++
++import mozilla.components.browser.state.selector.getNormalOrPrivateTabs
++import mozilla.components.browser.state.selector.selectedTab
++import mozilla.components.browser.state.state.BrowserState
++import org.mozilla.fenix.tabstray.ext.isActiveDownload
++
++/** What to do when back is pressed on a tab that has no history left and no parent tab to return to. */
++internal sealed class CloseTabOnBack {
++    /** Keep the default behavior. */
++    data object NotHandled : CloseTabOnBack()
++
++    /** Close [tabId] and show another tab, never picking one of [excludedFallbackTabIds]. */
++    data class ShowNextTab(val tabId: String, val excludedFallbackTabIds: Set<String>) : CloseTabOnBack()
++
++    /** Close [tabId] and show the homepage, as the only tabs left are in the other browsing mode. */
++    data class ShowHome(val tabId: String) : CloseTabOnBack()
++
++    /** Close [tabId], the last open tab, and leave the app. */
++    data class ExitApp(val tabId: String) : CloseTabOnBack()
++}
++
++/**
++ * Decides how to close the selected tab when back is pressed.
++ *
++ * @param inactiveTabIds Tabs that should only be shown next if there are no active tabs left.
++ */
++internal fun BrowserState.closeTabOnBack(inactiveTabIds: Set<String>): CloseTabOnBack {
++    val tab = selectedTab ?: return CloseTabOnBack.NotHandled
++    val isPrivate = tab.content.private
++    val sameModeTabIds = getNormalOrPrivateTabs(isPrivate).map { it.id }.filter { it != tab.id }
++
++    return when {
++        sameModeTabIds.isNotEmpty() ->
++            CloseTabOnBack.ShowNextTab(
++                tabId = tab.id,
++                excludedFallbackTabIds =
++                    if (inactiveTabIds.containsAll(sameModeTabIds)) emptySet() else inactiveTabIds,
++            )
++        // Closing the last private tab would cancel its downloads.
++        isPrivate && downloads.values.any { it.private && it.isActiveDownload() } -> CloseTabOnBack.NotHandled
++        tabs.size > 1 -> CloseTabOnBack.ShowHome(tab.id)
++        else -> CloseTabOnBack.ExitApp(tab.id)
++    }
++}
+diff --git a/mobile/android/fenix/app/src/test/java/org/mozilla/fenix/browser/CloseTabOnBackTest.kt b/mobile/android/fenix/app/src/test/java/org/mozilla/fenix/browser/CloseTabOnBackTest.kt
+new file mode 100644
+index 000000000..cfe7a5a95
+--- /dev/null
++++ b/mobile/android/fenix/app/src/test/java/org/mozilla/fenix/browser/CloseTabOnBackTest.kt
+@@ -0,0 +1,40 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.browser
++
++import mozilla.components.browser.state.state.BrowserState
++import mozilla.components.browser.state.state.createTab
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class CloseTabOnBackTest {
++    private val a = createTab("https://a.example", id = "a")
++    private val b = createTab("https://b.example", id = "b")
++    private val private = createTab("https://p.example", id = "p", private = true)
++
++    @Test
++    fun `WHEN other tabs are open THEN show the next tab`() {
++        val state = BrowserState(tabs = listOf(a, b), selectedTabId = "a")
++        assertEquals(CloseTabOnBack.ShowNextTab("a", emptySet()), state.closeTabOnBack(emptySet()))
++    }
++
++    @Test
++    fun `WHEN only inactive tabs are left THEN they can be shown`() {
++        val state = BrowserState(tabs = listOf(a, b), selectedTabId = "a")
++        assertEquals(CloseTabOnBack.ShowNextTab("a", emptySet()), state.closeTabOnBack(setOf("b")))
++    }
++
++    @Test
++    fun `WHEN the only tabs left are private THEN show home`() {
++        val state = BrowserState(tabs = listOf(a, private), selectedTabId = "a")
++        assertEquals(CloseTabOnBack.ShowHome("a"), state.closeTabOnBack(emptySet()))
++    }
++
++    @Test
++    fun `WHEN it is the last tab THEN exit the app`() {
++        val state = BrowserState(tabs = listOf(a), selectedTabId = "a")
++        assertEquals(CloseTabOnBack.ExitApp("a"), state.closeTabOnBack(emptySet()))
++    }
++}
+-- 
+2.43.0
+

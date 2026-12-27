@@ -102,18 +102,18 @@ def new_tab_then_back(name, expect):
 
 results = []
 print(adb("install", "-r", sys.argv[1], timeout=600)[-60:])
-main = ["shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", PKG]
-adb(*main); time.sleep(40)
+main = ["shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", f"{PKG}/{PKG}.App"]
+print(adb(*main)); time.sleep(40); show("opened")
 adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS")
 for _ in range(9):
     if not tap("not now", "skip", "cancel", "continue", "save and continue", "start browsing", "done", tries=2):
         break
-adb(*main); time.sleep(6); show("home, no tabs")
+adb(*main); time.sleep(6); show("home, no tabs"); opened = front()
 for i in range(3):
     if not front():
         break
     back(f"no tabs: back {i + 1}")
-check("with no tabs, back leaves the app", not front())
+check("with no tabs, back leaves the app", opened and not front())
 view("https://example.com/"); view("https://example.org/"); show("two tabs")
 new_tab_then_back("back returns to current tab", "example.org")
 tap_match(r"open tab|tabs? open"); tap_match(r"example domain.*example\.com|example\.com|^example domain"); time.sleep(3); show("switched tab")

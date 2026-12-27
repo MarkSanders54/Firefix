@@ -58,6 +58,13 @@ adb("logcat", "-c")
 start = ["shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", "firefix://urls_bookmarks", PKG]
 print(adb(*start)); time.sleep(40)
 show("opened")
+adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS")
+for _ in range(9):
+    if any(n["content-desc"].lower() == "import from file" for n in nodes()):
+        break
+    if not tap("not now", "skip", "cancel", "continue", "save and continue", "start browsing", "done", "next", "close", tries=2):
+        break
+show("after welcome")
 if not any("import from file" == n["content-desc"].lower() for n in nodes()):
     print(adb(*start)); time.sleep(20); show("opened again")
 PID0 = (adb("shell", "pidof", PKG).split() or ["0"])[0]

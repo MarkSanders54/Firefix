@@ -39,11 +39,14 @@ def tap(*labels, tries=15):
     return False
 
 
+PID = "0"
+
+
 def report():
     print("=== crash output")
     print(adb("logcat", "-d", "-b", "crash")[-9000:])
-    log = adb("logcat", "-d", "-v", "brief").splitlines()
-    hits = [i for i, l in enumerate(log) if re.search(r"FATAL|Uncaught|has died|AndroidRuntime: |Exception", l)]
+    log = adb("logcat", "-d", "-v", "brief", "--pid=" + PID).splitlines()
+    hits = [i for i, l in enumerate(log) if re.search(r"FATAL EXCEPTION|Uncaught|has died|E/AndroidRuntime|CrashReporter|firefi.*Exception", l)]
     keep = sorted({j for i in hits for j in range(i - 1, i + 25) if 0 <= j < len(log)})
     print("\n".join(log[j] for j in keep)[-14000:])
     print(adb("shell", "dumpsys", "dropbox", "--print", "data_app_crash")[-6000:])
@@ -57,7 +60,9 @@ print(adb(*start)); time.sleep(40)
 show("opened")
 if not any("import from file" == n["content-desc"].lower() for n in nodes()):
     print(adb(*start)); time.sleep(20); show("opened again")
+PID0 = (adb("shell", "pidof", PKG).split() or ["0"])[0]
 ok = tap("import from file") and tap("export to file")
+PID = PID0
 pid = adb("shell", "pidof", PKG).strip()
 show("after export tapped"); print("pid", pid)
 if ok:

@@ -4,26 +4,94 @@ on:
     branches: [test-export]
 permissions:
   contents: read
+  actions: read
 jobs:
+  build:
+    if: "!contains(github.event.head_commit.message, '[reuse')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      TAG: FIREFOX_162_0_2_RELEASE
+      VERSION: 162.0.2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Download Firefox source
+        run: git clone --quiet --depth 1 --branch "$TAG" https://github.com/mozilla-firefox/firefox.git "$RUNNER_TEMP/firefox"
+
+      - name: Apply changes
+        run: ./scripts/prepare.sh "$RUNNER_TEMP/firefox"
+
+      - name: Install build tools
+        working-directory: ${{ runner.temp }}/firefox
+        run: |
+          ./mach --no-interactive bootstrap --application-choice mobile_android_artifact_mode --no-system-changes --no-agentic-tools
+          cat >> mozconfig <<'EOF'
+          ac_add_options --enable-bootstrap
+          ac_add_options --target=x86_64
+          EOF
+          cat mozconfig
+
+      - name: Build
+        working-directory: ${{ runner.temp }}/firefox
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx8g -Dorg.gradle.workers.max=2
+        run: |
+          MOZ_BUILD_DATE="$(date -u +%Y%m%d%H%M%S)"
+          export MOZ_BUILD_DATE
+          ./mach build
+          ./mach gradle fenix:assembleRelease -PdisableDebugSigning -PversionName="$VERSION"
+
+      - name: Collect the unsigned APK
+        run: |
+          mkdir -p out
+          apk="$(find "$RUNNER_TEMP/firefox" -path '*fenix/app/outputs/apk/release/*x86_64*.apk' | head -1)"
+          test -n "$apk"
+          unzip -l "$apk" | grep 'lib/x86_64/libxul.so'
+          cp "$apk" out/unsigned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-apk
+          path: out/unsigned.apk
+          retention-days: 2
+
   test:
+    needs: build
+    if: always() && needs.build.result != 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - env:
           GH_TOKEN: ${{ github.token }}
+          MSG: ${{ github.event.head_commit.message }}
         run: |
-          gh release download --pattern '*.apk' --output app.apk
+          run="$(sed -nE 's/.*\[reuse ([0-9]+)\].*/\1/p' <<<"$MSG" | head -1)"
+          gh run download "${run:-$GITHUB_RUN_ID}" -n unsigned-apk
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          keytool -genkeypair -keystore t.p12 -storetype PKCS12 -storepass android -alias t -keyalg RSA -dname CN=t
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -1)"
+          "$tools/zipalign" -f -p 4 unsigned.apk app.apk
+          "$tools/apksigner" sign --ks t.p12 --ks-pass pass:android app.apk
       - name: Start emulator and test
         run: |
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           export ANDROID_AVD_HOME="$HOME/avd"; mkdir -p "$ANDROID_AVD_HOME"
-          (yes || true) | sdkmanager --install emulator platform-tools "system-images;android-30;google_apis;x86_64" >/dev/null
-          echo no | avdmanager create avd -n t -k "system-images;android-30;google_apis;x86_64" -d pixel_6
+          (yes || true) | sdkmanager --install emulator platform-tools "system-images;android-33;google_apis;x86_64" >/dev/null
+          echo no | avdmanager create avd -n t -k "system-images;android-33;google_apis;x86_64" -d pixel_6
           emulator -avd t -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -memory 4096 >emu.log 2>&1 &
-          sleep 5; pgrep -f qemu >/dev/null || { cat emu.log; exit 1; }
           timeout 400 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { tail -30 emu.log; exit 1; }
           sleep 15
           python3 test/export.py app.apk

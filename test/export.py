@@ -27,7 +27,7 @@ def show(label):
 
 def tap(*labels, tries=15):
     for _ in range(tries):
-        for n in nodes():
+        for n in reversed(nodes()):
             if (n["text"].lower() in labels or n["content-desc"].lower() in labels) and n["bounds"]:
                 a, b, c, d = map(int, re.findall(r"\d+", n["bounds"]))
                 adb("shell", "input", "tap", str((a + c) // 2), str((b + d) // 2))
@@ -68,6 +68,16 @@ show("after welcome")
 if not any("import from file" == n["content-desc"].lower() for n in nodes()):
     print(adb(*start)); time.sleep(20); show("opened again")
 PID0 = (adb("shell", "pidof", PKG).split() or ["0"])[0]
+adb("push", "test/sample.html", "/sdcard/Download/sample.html")
+adb("shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file:///sdcard/Download/sample.html")
+tap("import from file")
+tap("import from file")  # The menu button and the menu item share this label.
+show("import picker")
+if not tap("sample.html", tries=3):
+    tap("show roots") and tap("downloads") and tap("sample.html")
+time.sleep(5)
+show("after import")
+adb("logcat", "-c")
 ok = tap("import from file") and tap("export to file")
 PID = PID0
 pid = adb("shell", "pidof", PKG).strip()

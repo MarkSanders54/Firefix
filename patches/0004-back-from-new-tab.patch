@@ -1,0 +1,52 @@
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/HomeFragment.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/HomeFragment.kt
+index 9ea2f90b..1874ce76 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/HomeFragment.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/HomeFragment.kt
+@@ -1322,9 +1322,8 @@ class HomeFragment : Fragment(), UserInteractionHandler, OnLongPressedListener {
+     }
+ 
+     override fun onBackPressed(): Boolean {
+-        if (context == null || !requireComponents.settings.enableHomepageAsNewTab) {
+-            return false
+-        }
++        if (context == null) return false
++        if (!requireComponents.settings.enableHomepageAsNewTab) return returnToTab()
+ 
+         return goBackFromHomepage(
+             browserStore = store,
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/ReturnToTab.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/ReturnToTab.kt
+new file mode 100644
+index 00000000..23968d40
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/ReturnToTab.kt
+@@ -0,0 +1,30 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.home
++
++import androidx.navigation.fragment.findNavController
++import mozilla.components.browser.state.selector.getNormalOrPrivateTabs
++import mozilla.components.browser.state.selector.selectedTab
++import mozilla.components.browser.state.state.BrowserState
++import org.mozilla.fenix.ext.requireComponents
++
++/**
++ * Goes from the homepage back to the tab that was being viewed.
++ *
++ * @return `false` if there is no open tab to return to in the current browsing mode.
++ */
++internal fun HomeFragment.returnToTab(): Boolean {
++    val isPrivate = requireComponents.appStore.state.mode.isPrivate
++    val tabId = requireComponents.core.store.state.tabToReturnTo(isPrivate) ?: return false
++
++    requireComponents.useCases.tabsUseCases.selectTab(tabId)
++    navigateFromHomeFragmentToBrowserFragment(findNavController())
++    return true
++}
++
++/** The tab being viewed or, if it belongs to the other browsing mode, the last one used in this mode. */
++internal fun BrowserState.tabToReturnTo(isPrivate: Boolean): String? =
++    selectedTab?.takeIf { it.content.private == isPrivate }?.id
++        ?: getNormalOrPrivateTabs(isPrivate).asReversed().maxByOrNull { it.lastAccess }?.id

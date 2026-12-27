@@ -1,20 +1,64 @@
+diff --git a/mobile/android/android-components/components/feature/importer/src/main/java/mozilla/components/feature/importer/FilePicker.kt b/mobile/android/android-components/components/feature/importer/src/main/java/mozilla/components/feature/importer/FilePicker.kt
+index a5ce379c..80f7133c 100644
+--- a/mobile/android/android-components/components/feature/importer/src/main/java/mozilla/components/feature/importer/FilePicker.kt
++++ b/mobile/android/android-components/components/feature/importer/src/main/java/mozilla/components/feature/importer/FilePicker.kt
+@@ -4,23 +4,32 @@
+ 
+ package mozilla.components.feature.importer
+ 
++import android.content.ActivityNotFoundException
+ import android.net.Uri
++import android.widget.Toast
+ import androidx.activity.compose.rememberLauncherForActivityResult
+ import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.ui.platform.LocalContext
+ 
+ @Composable
+ internal fun FilePicker(
+     mimeType: String,
+     onFileSelected: (Uri?) -> Unit,
+ ) {
++    val context = LocalContext.current
+     val launcher =
+         rememberLauncherForActivityResult(contract = ActivityResultContracts.GetContent()) { uri ->
+             onFileSelected(uri)
+         }
+ 
+     LaunchedEffect(Unit) {
+-        launcher.launch(mimeType)
++        try {
++            launcher.launch(mimeType)
++        } catch (_: ActivityNotFoundException) {
++            Toast.makeText(context, "No app on this device can pick a file", Toast.LENGTH_LONG).show()
++            onFileSelected(null)
++        }
+     }
+ }
 diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksExport.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksExport.kt
 new file mode 100644
-index 00000000..d83f612f
+index 00000000..d6cf1443
 --- /dev/null
 +++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksExport.kt
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,102 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 +
 +package org.mozilla.fenix.bookmarks
 +
++import android.content.ActivityNotFoundException
++import android.content.ContentValues
 +import android.content.Context
 +import android.net.Uri
++import android.os.Build
++import android.os.Environment
++import android.provider.MediaStore
 +import android.widget.Toast
 +import androidx.activity.compose.rememberLauncherForActivityResult
 +import androidx.activity.result.contract.ActivityResultContracts
++import androidx.annotation.StringRes
 +import androidx.compose.runtime.Composable
 +import androidx.compose.runtime.rememberCoroutineScope
 +import androidx.compose.ui.platform.LocalContext
@@ -29,30 +73,64 @@ index 00000000..d83f612f
 +import org.mozilla.fenix.R
 +import org.mozilla.fenix.ext.bookmarkStorage
 +
-+/** Returns a function that asks where to save a bookmarks file, then exports every bookmark to it. */
++private const val MIME_TYPE = "text/html"
++
++/**
++ * Returns a function that exports every bookmark to a file. It asks where to save the file, or uses the Downloads
++ * folder on devices that have no app to ask with.
++ */
 +@Composable
 +internal fun rememberBookmarksExporter(): () -> Unit {
 +    val context = LocalContext.current
 +    val scope = rememberCoroutineScope()
++
++    fun export(@StringRes successMessage: Int, openFile: () -> Uri) {
++        scope.launch {
++            val message =
++                exportBookmarks(context, context.bookmarkStorage, openFile)
++                    .fold(
++                        onSuccess = { context.getString(successMessage, it) },
++                        onFailure = { context.getString(R.string.firefix_bookmark_export_failure) },
++                    )
++            Toast.makeText(context.applicationContext, message, Toast.LENGTH_LONG).show()
++        }
++    }
++
 +    val launcher =
-+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/html")) { uri ->
++        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(MIME_TYPE)) { uri ->
 +            if (uri != null) {
-+                scope.launch {
-+                    val message =
-+                        exportBookmarks(context, context.bookmarkStorage, uri)
-+                            .fold(
-+                                onSuccess = { context.getString(R.string.firefix_bookmark_export_success, it) },
-+                                onFailure = { context.getString(R.string.firefix_bookmark_export_failure) },
-+                            )
-+                    Toast.makeText(context.applicationContext, message, Toast.LENGTH_LONG).show()
-+                }
++                export(R.string.firefix_bookmark_export_success) { uri }
 +            }
 +        }
-+    return { launcher.launch("bookmarks-${LocalDate.now()}.html") }
++    return {
++        val fileName = "bookmarks-${LocalDate.now()}.html"
++        try {
++            launcher.launch(fileName)
++        } catch (_: ActivityNotFoundException) {
++            export(R.string.firefix_bookmark_export_downloads) { createDownload(context, fileName) }
++        }
++    }
 +}
 +
-+/** Writes all bookmarks to [uri] and returns how many were exported. */
-+private suspend fun exportBookmarks(context: Context, storage: BookmarksStorage, uri: Uri): Result<Int> =
++/** Creates an empty file in the Downloads folder. Android adds a number to the name if it is taken. */
++private fun createDownload(context: Context, fileName: String): Uri {
++    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) throw IOException("Needs Android 10")
++    val values =
++        ContentValues().apply {
++            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
++            put(MediaStore.MediaColumns.MIME_TYPE, MIME_TYPE)
++            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
++        }
++    return context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
++        ?: throw IOException("Can't create file")
++}
++
++/** Writes all bookmarks to the file that [openFile] provides and returns how many were exported. */
++private suspend fun exportBookmarks(
++    context: Context,
++    storage: BookmarksStorage,
++    openFile: () -> Uri,
++): Result<Int> =
 +    // Finish writing even if the screen is closed, so that no partial file is left behind.
 +    withContext(NonCancellable + Dispatchers.IO) {
 +        runCatching {
@@ -60,7 +138,8 @@ index 00000000..d83f612f
 +                storage.getTree(BookmarkRoot.Root.id, recursive = true).getOrThrow()
 +                    ?: throw IOException("No bookmarks root")
 +            val export = root.toBookmarksFile(BookmarkRoot.Mobile.id, composeRootTitles(context))
-+            val stream = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Can't open file")
++            val stream =
++                context.contentResolver.openOutputStream(openFile(), "wt") ?: throw IOException("Can't open file")
 +            stream.use { it.write(export.html.toByteArray()) }
 +            export.count
 +        }
@@ -177,10 +256,10 @@ index 9190824a..892eaee9 100644
      /**
 diff --git a/mobile/android/fenix/app/src/main/res/values/firefix_strings.xml b/mobile/android/fenix/app/src/main/res/values/firefix_strings.xml
 new file mode 100644
-index 00000000..bbe8456f
+index 00000000..b3cf10cb
 --- /dev/null
 +++ b/mobile/android/fenix/app/src/main/res/values/firefix_strings.xml
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,14 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<!-- This Source Code Form is subject to the terms of the Mozilla Public
 +   - License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -190,6 +269,8 @@ index 00000000..bbe8456f
 +    <string name="firefix_bookmark_export" translatable="false">Export to file</string>
 +    <!-- Message shown after a bookmarks export. %1$d is the number of bookmarks. -->
 +    <string name="firefix_bookmark_export_success" translatable="false">Bookmarks exported: %1$d</string>
++    <!-- Message shown after a bookmarks export to the Downloads folder. %1$d is the number of bookmarks. -->
++    <string name="firefix_bookmark_export_downloads" translatable="false">Bookmarks exported to Downloads: %1$d</string>
 +    <!-- Message shown when a bookmarks export fails. -->
 +    <string name="firefix_bookmark_export_failure" translatable="false">Couldn’t export bookmarks. Try again.</string>
 +</resources>

@@ -86,9 +86,21 @@ if ok:
     ok = tap("save")
     time.sleep(6)
     show("after save")
+print(adb("shell", "ls", "-la", "/sdcard/Download"))
+adb("shell", "rm", "-f", "/sdcard/Download/bookmarks-*.html")
+# Now act like a phone with no file picker at all.
+for pkg in re.findall(r"package:(\S*documentsui\S*)", adb("shell", "pm", "list", "packages")):
+    print(adb("shell", "pm", "disable-user", "--user", "0", pkg))
+print(adb("shell", "cmd", "package", "query-activities", "--brief", "-a", "android.intent.action.CREATE_DOCUMENT", "-c", "android.intent.category.DEFAULT", "-t", "text/html"))
+ok = tap("import from file") and tap("export to file") and ok
+time.sleep(3)
+show("no picker: after export")
 files = adb("shell", "ls", "-la", "/sdcard/Download")
 print(files)
 print(adb("shell", "cat /sdcard/Download/bookmarks-*.html"))
+ok = tap("import from file") and tap("import from file") and ok
+time.sleep(3)
+show("no picker: after import")
 now = adb("shell", "pidof", PKG).strip()
 print("pid now", now)
 report()

@@ -75,7 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: ["36"]
+        api: ["33", "36"]
     steps:
       - uses: actions/checkout@v4
       - env:
@@ -99,4 +99,4 @@ jobs:
           emulator -avd t -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -memory 4096 >emu.log 2>&1 &
           timeout 400 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { tail -30 emu.log; exit 1; }
           sleep 15
-          python3 test/back.py app.apk
+          python3 test/back.py app.apk || { adb devices; free -m; tail -40 emu.log; exit 1; }

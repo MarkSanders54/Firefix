@@ -1,0 +1,195 @@
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksExport.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksExport.kt
+new file mode 100644
+index 00000000..d83f612f
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksExport.kt
+@@ -0,0 +1,61 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.bookmarks
++
++import android.content.Context
++import android.net.Uri
++import android.widget.Toast
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.ui.platform.LocalContext
++import java.io.IOException
++import java.time.LocalDate
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import mozilla.appservices.places.BookmarkRoot
++import mozilla.components.concept.storage.BookmarksStorage
++import org.mozilla.fenix.R
++import org.mozilla.fenix.ext.bookmarkStorage
++
++/** Returns a function that asks where to save a bookmarks file, then exports every bookmark to it. */
++@Composable
++internal fun rememberBookmarksExporter(): () -> Unit {
++    val context = LocalContext.current
++    val scope = rememberCoroutineScope()
++    val launcher =
++        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/html")) { uri ->
++            if (uri != null) {
++                scope.launch {
++                    val message =
++                        exportBookmarks(context, context.bookmarkStorage, uri)
++                            .fold(
++                                onSuccess = { context.getString(R.string.firefix_bookmark_export_success, it) },
++                                onFailure = { context.getString(R.string.firefix_bookmark_export_failure) },
++                            )
++                    Toast.makeText(context.applicationContext, message, Toast.LENGTH_LONG).show()
++                }
++            }
++        }
++    return { launcher.launch("bookmarks-${LocalDate.now()}.html") }
++}
++
++/** Writes all bookmarks to [uri] and returns how many were exported. */
++private suspend fun exportBookmarks(context: Context, storage: BookmarksStorage, uri: Uri): Result<Int> =
++    // Finish writing even if the screen is closed, so that no partial file is left behind.
++    withContext(NonCancellable + Dispatchers.IO) {
++        runCatching {
++            val root =
++                storage.getTree(BookmarkRoot.Root.id, recursive = true).getOrThrow()
++                    ?: throw IOException("No bookmarks root")
++            val export = root.toBookmarksFile(BookmarkRoot.Mobile.id, composeRootTitles(context))
++            val stream = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Can't open file")
++            stream.use { it.write(export.html.toByteArray()) }
++            export.count
++        }
++    }
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksFile.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksFile.kt
+new file mode 100644
+index 00000000..eab9f60c
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksFile.kt
+@@ -0,0 +1,64 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.bookmarks
++
++import mozilla.components.concept.storage.BookmarkNode
++import mozilla.components.concept.storage.BookmarkNodeType
++
++private const val MS_PER_SECOND = 1000L
++
++/** A bookmarks file in the Netscape format that every major browser can import. */
++internal data class BookmarksFile(val html: String, val count: Int)
++
++/**
++ * Converts the root of the bookmarks tree to a [BookmarksFile].
++ *
++ * @param mobileRootGuid The folder that mobile bookmarks live in. Its contents go at the top level of the file.
++ * @param rootTitles Readable names for the other built-in folders, which are left out if they are empty.
++ */
++internal fun BookmarkNode.toBookmarksFile(mobileRootGuid: String, rootTitles: Map<String, String>): BookmarksFile {
++    val roots = children.orEmpty()
++    val nodes =
++        roots.filter { it.guid == mobileRootGuid }.flatMap { it.children.orEmpty() } +
++            roots
++                .filter { it.guid != mobileRootGuid && !it.children.isNullOrEmpty() }
++                .map { it.copy(title = rootTitles[it.title] ?: it.title) }
++
++    var count = 0
++    val html = buildString {
++        append("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n")
++        append("<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n")
++        append("<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n")
++
++        fun writeList(items: List<BookmarkNode>, indent: String) {
++            append("$indent<DL><p>\n")
++            items.forEach { node ->
++                val dates = "ADD_DATE=\"${node.dateAdded / MS_PER_SECOND}\" " +
++                    "LAST_MODIFIED=\"${node.lastModified / MS_PER_SECOND}\""
++                val title = node.title.orEmpty().escapeHtml()
++                when (node.type) {
++                    BookmarkNodeType.FOLDER -> {
++                        append("$indent    <DT><H3 $dates>$title</H3>\n")
++                        writeList(node.children.orEmpty(), "$indent    ")
++                    }
++                    BookmarkNodeType.ITEM -> {
++                        val url = node.url
++                        if (!url.isNullOrBlank()) {
++                            append("$indent    <DT><A HREF=\"${url.escapeHtml()}\" $dates>$title</A>\n")
++                            count++
++                        }
++                    }
++                    BookmarkNodeType.SEPARATOR -> append("$indent    <HR>\n")
++                }
++            }
++            append("$indent</DL><p>\n")
++        }
++        writeList(nodes, "")
++    }
++    return BookmarksFile(html, count)
++}
++
++private fun String.escapeHtml() =
++    replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksScreen.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksScreen.kt
+index c7a9683a..b4679fab 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksScreen.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/bookmarks/BookmarksScreen.kt
+@@ -983,13 +983,21 @@ private fun RootBookmarksOverflowMenu(store: BookmarksStore) {
+         store.stateFlow.map { store.state.rootMenuShown }
+     }
+         .collectAsState(initial = store.state.rootMenuShown)
++    val exportBookmarks = rememberBookmarksExporter()
+ 
+     val menuItems =
+         listOf(
+             MenuItem.TextItem(
+                 text = Text.Resource(R.string.bookmark_import_menu_button),
+                 onClick = { store.dispatch(ImportAction.ImportFileClicked.FromMenu) },
+-            )
++            ),
++            MenuItem.TextItem(
++                text = Text.Resource(R.string.firefix_bookmark_export),
++                onClick = {
++                    store.dispatch(RootOverflowMenuDismissed)
++                    exportBookmarks()
++                },
++            ),
+         )
+ 
+     DropdownMenu(
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/utils/Settings.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/utils/Settings.kt
+index 9190824a..892eaee9 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/utils/Settings.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/utils/Settings.kt
+@@ -2963,7 +2963,7 @@ class Settings(
+     var importBookmarksFeatureFlagEnabled by
+         booleanPreference(
+             key = appContext.getPreferenceKey(R.string.pref_key_enable_import_bookmarks),
+-            default = { FxNimbus.features.importBookmarks.value().enabled },
++            default = true,
+         )
+ 
+     /**
+diff --git a/mobile/android/fenix/app/src/main/res/values/firefix_strings.xml b/mobile/android/fenix/app/src/main/res/values/firefix_strings.xml
+new file mode 100644
+index 00000000..bbe8456f
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/res/values/firefix_strings.xml
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<resources>
++    <!-- Menu item that saves all bookmarks to a file. -->
++    <string name="firefix_bookmark_export" translatable="false">Export to file</string>
++    <!-- Message shown after a bookmarks export. %1$d is the number of bookmarks. -->
++    <string name="firefix_bookmark_export_success" translatable="false">Bookmarks exported: %1$d</string>
++    <!-- Message shown when a bookmarks export fails. -->
++    <string name="firefix_bookmark_export_failure" translatable="false">Couldn’t export bookmarks. Try again.</string>
++</resources>

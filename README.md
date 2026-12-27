@@ -4,6 +4,7 @@ Browser tweaks: a small set of patches on top of Firefox for Android, built auto
 
 - **Back closes the tab.** With no history left, back closes the tab and shows the next one. Firefix only exits after the last tab closes.
 - **No download dot.** Finished downloads don't add a dot to the menu.
+- **Bookmark files.** The bookmarks menu can import from and export to a standard HTML bookmarks file.
 
 GitHub checks daily for a new Firefox release, reapplies `patches/`, and publishes a signed ARM64 APK under Releases. If an update can't be built, it opens an issue.
 

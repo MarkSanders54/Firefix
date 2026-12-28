@@ -108,7 +108,7 @@ jobs:
         env:
           # Private repositories get a machine with half the memory.
           PRIVATE: ${{ needs.check.outputs.private }}
-          GRADLE_OPTS: ${{ needs.check.outputs.private == 'true' && '-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.workers.max=1 -Dkotlin.compiler.execution.strategy=in-process' || '-Dorg.gradle.jvmargs=-Xmx8g -Dorg.gradle.workers.max=2' }}
+          GRADLE_OPTS: ${{ needs.check.outputs.private == 'true' && '-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.workers.max=1' || '-Dorg.gradle.jvmargs=-Xmx8g -Dorg.gradle.workers.max=2' }}
         run: |
           MOZ_BUILD_DATE="$(date -u +%Y%m%d%H%M%S)"
           export MOZ_BUILD_DATE
@@ -116,7 +116,10 @@ jobs:
           if [ "$PRIVATE" = true ]; then
             # Code checks take a lot of memory and don't change the APK.
             light=(-x lintVitalRelease)
+            mkdir -p ~/.gradle
+            echo "kotlin.compiler.execution.strategy=in-process" >> ~/.gradle/gradle.properties
             (while sleep 60; do free -m | awk 'NR==2{u=$3} NR==3{print "memory used:", u, "MB, swap used:", $3, "MB"}'; done) &
+            trap "kill $!" EXIT
           fi
           ./mach build
           ./mach gradle fenix:assembleRelease -PdisableDebugSigning -PversionName="$VERSION" "${light[@]}"

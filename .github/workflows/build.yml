@@ -84,6 +84,8 @@ jobs:
         run: git clone --quiet --depth 1 --branch "$TAG" https://github.com/mozilla-firefox/firefox.git "$RUNNER_TEMP/firefox"
 
       - name: Apply changes
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
         run: ./scripts/prepare.sh "$RUNNER_TEMP/firefox"
 
       - name: Install build tools
@@ -104,7 +106,7 @@ jobs:
           MOZ_BUILD_DATE="$(date -u +%Y%m%d%H%M%S)"
           export MOZ_BUILD_DATE
           ./mach build
-          ./mach gradle fenix:assembleRelease -PdisableDebugSigning -PversionName="$VERSION"
+          ./mach gradle fenix:assembleRelease -PdisableDebugSigning -PversionName="$VERSION-$GITHUB_RUN_NUMBER"
 
       - name: Collect the unsigned APK
         run: |

@@ -1,0 +1,644 @@
+diff --git a/mobile/android/fenix/app/src/main/AndroidManifest.xml b/mobile/android/fenix/app/src/main/AndroidManifest.xml
+index 221b8484..3fbbc3a7 100644
+--- a/mobile/android/fenix/app/src/main/AndroidManifest.xml
++++ b/mobile/android/fenix/app/src/main/AndroidManifest.xml
+@@ -65,6 +65,9 @@
+     'uninstall survey' experiment. This is ONLY used to uninstall the Firefox application -->
+     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" tools:node="replace" />
+ 
++    <!-- Needed for Firefix to update itself without asking each time -->
++    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
++
+     <permission
+         android:name="${applicationId}.permission.PROFILER_INTERNAL"
+         android:protectionLevel="signature" />
+@@ -831,6 +834,14 @@
+             android:name=".privacyreport.PrivacyReportNotificationReceiver"
+             android:exported="false" />
+ 
++        <receiver
++            android:name=".update.UpdateReceiver"
++            android:exported="false">
++            <intent-filter>
++                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
++            </intent-filter>
++        </receiver>
++
+         <service
+             android:name=".session.PrivateNotificationService"
+             android:exported="false"
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/FenixApplication.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/FenixApplication.kt
+index a1b93d90..5c6bbbd7 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/FenixApplication.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/FenixApplication.kt
+@@ -145,6 +145,7 @@ import org.mozilla.fenix.settings.doh.DohSettingsProvider
+ import org.mozilla.fenix.startupCrash.StartupCrashActivity
+ import org.mozilla.fenix.theme.ThemeProvider
+ import org.mozilla.fenix.theme.getTheme
++import org.mozilla.fenix.update.FirefixUpdates
+ import org.mozilla.fenix.utils.Settings
+ import org.mozilla.fenix.utils.isLargeScreenSize
+ import org.mozilla.fenix.wallpapers.Wallpaper
+@@ -511,6 +512,7 @@ open class FenixApplication : Application(), Provider, ThemeProvider {
+         queueDownloadWallpapers(queue)
+         queueUpdateAutofillServiceState(queue)
+         queuePublishSearchBarWidgetPreviews(queue)
++        runOnVisualCompleteness(queue) { FirefixUpdates.schedule(this) }
+ 
+         if (components.settings.enableFxSuggest) {
+             queueSuggestIngest(queue)
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/FirefixUpdates.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/FirefixUpdates.kt
+new file mode 100644
+index 00000000..b9306180
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/FirefixUpdates.kt
+@@ -0,0 +1,74 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.update
++
++import android.content.Context
++import androidx.core.content.edit
++import androidx.work.BackoffPolicy
++import androidx.work.Constraints
++import androidx.work.ExistingPeriodicWorkPolicy
++import androidx.work.ExistingWorkPolicy
++import androidx.work.NetworkType
++import androidx.work.OneTimeWorkRequestBuilder
++import androidx.work.PeriodicWorkRequestBuilder
++import androidx.work.WorkManager
++import androidx.work.workDataOf
++import java.io.File
++import java.util.concurrent.TimeUnit
++import org.mozilla.fenix.R
++
++private const val PREFERENCES = "firefix_updates"
++private const val PREF_ENABLED = "enabled"
++private const val PREF_INSTALLING_BUILD = "installing_build"
++private const val PERIODIC_WORK = "firefix-update"
++private const val MANUAL_WORK = "firefix-update-now"
++private const val CHECK_INTERVAL_HOURS = 12L
++private const val RETRY_DELAY_MINUTES = 10L
++
++/** Settings and scheduling for Firefix's own updates. */
++internal object FirefixUpdates {
++    /** The number at the end of this build's release name, or 0 for a build that isn't a release. */
++    fun currentBuild(context: Context): Int = context.resources.getInteger(R.integer.firefix_build)
++
++    fun isEnabled(context: Context): Boolean = preferences(context).getBoolean(PREF_ENABLED, true)
++
++    fun setEnabled(context: Context, enabled: Boolean) {
++        preferences(context).edit { putBoolean(PREF_ENABLED, enabled) }
++        if (enabled) schedule(context, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE)
++    }
++
++    /** The build that was being installed when Firefix was last closed by an update. */
++    fun installingBuild(context: Context): Int = preferences(context).getInt(PREF_INSTALLING_BUILD, 0)
++
++    fun setInstallingBuild(context: Context, build: Int) {
++        // The update closes the app, so this has to be on disk before it starts.
++        preferences(context).edit(commit = true) { putInt(PREF_INSTALLING_BUILD, build) }
++    }
++
++    fun downloadsFolder(context: Context): File = File(context.cacheDir, "firefix_updates")
++
++    /** Starts the regular background check, if it isn't running already. */
++    fun schedule(context: Context, policy: ExistingPeriodicWorkPolicy = ExistingPeriodicWorkPolicy.KEEP) {
++        if (currentBuild(context) == 0) return
++        val request =
++            PeriodicWorkRequestBuilder<UpdateWorker>(CHECK_INTERVAL_HOURS, TimeUnit.HOURS)
++                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
++                .setBackoffCriteria(BackoffPolicy.LINEAR, RETRY_DELAY_MINUTES, TimeUnit.MINUTES)
++                .build()
++        WorkManager.getInstance(context).enqueueUniquePeriodicWork(PERIODIC_WORK, policy, request)
++    }
++
++    /** Checks right away on any connection, and installs an update even though Firefix is in use. */
++    fun checkNow(context: Context) {
++        val request =
++            OneTimeWorkRequestBuilder<UpdateWorker>()
++                .setInputData(workDataOf(UpdateWorker.KEY_MANUAL to true))
++                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
++                .build()
++        WorkManager.getInstance(context).enqueueUniqueWork(MANUAL_WORK, ExistingWorkPolicy.KEEP, request)
++    }
++
++    private fun preferences(context: Context) = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
++}
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/Releases.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/Releases.kt
+new file mode 100644
+index 00000000..d86a508a
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/Releases.kt
+@@ -0,0 +1,106 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.update
++
++import java.io.File
++import java.io.IOException
++import java.net.HttpURLConnection
++import java.net.URL
++import java.security.MessageDigest
++import org.json.JSONArray
++
++private const val TIMEOUT_MS = 30_000
++private const val BUFFER_SIZE = 64 * 1024
++
++/**
++ * A published version of Firefix.
++ *
++ * @property name The version to show, such as 162.0.2-10.
++ * @property build The number at the end of [name], which goes up with every release.
++ * @property sha256 The checksum GitHub gives for the APK, if any.
++ */
++internal data class Release(val name: String, val build: Int, val url: String, val sha256: String?)
++
++internal object Releases {
++    private val tagPattern = Regex("""v(.+-(\d+))""")
++
++    /** Finds the newest release in the GitHub repository [repository]. */
++    fun newest(repository: String): Release? {
++        val connection = open("https://api.github.com/repos/$repository/releases?per_page=20")
++        return try {
++            parse(connection.inputStream.bufferedReader().readText())
++        } finally {
++            connection.disconnect()
++        }
++    }
++
++    fun parse(json: String): Release? {
++        val releases = JSONArray(json)
++        return (0 until releases.length())
++            .map { releases.getJSONObject(it) }
++            .filterNot { it.optBoolean("draft") || it.optBoolean("prerelease") }
++            .mapNotNull { release ->
++                val (name, build) = tagPattern.matchEntire(release.getString("tag_name"))?.destructured
++                    ?: return@mapNotNull null
++                val assets = release.getJSONArray("assets")
++                val apk = (0 until assets.length())
++                    .map { assets.getJSONObject(it) }
++                    .firstOrNull { it.getString("name").endsWith(".apk") }
++                    ?: return@mapNotNull null
++                Release(
++                    name = name,
++                    build = build.toIntOrNull() ?: return@mapNotNull null,
++                    url = apk.getString("browser_download_url"),
++                    sha256 = apk.optString("digest").takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:"),
++                )
++            }
++            .maxByOrNull { it.build }
++    }
++
++    /** Downloads the APK of [release] into [folder], or reuses it if it is already there. */
++    fun download(release: Release, folder: File): File {
++        val apk = File(folder, "${release.build}.apk")
++        if (apk.exists()) return apk
++
++        folder.deleteRecursively()
++        if (!folder.mkdirs()) throw IOException("Can't create the download folder")
++        val partial = File(folder, "${release.build}.part")
++        val digest = MessageDigest.getInstance("SHA-256")
++        val connection = open(release.url)
++        try {
++            connection.inputStream.use { input ->
++                partial.outputStream().use { output ->
++                    val buffer = ByteArray(BUFFER_SIZE)
++                    while (true) {
++                        val count = input.read(buffer)
++                        if (count < 0) break
++                        digest.update(buffer, 0, count)
++                        output.write(buffer, 0, count)
++                    }
++                }
++            }
++        } finally {
++            connection.disconnect()
++        }
++
++        val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
++        if (release.sha256 != null && !release.sha256.equals(sha256, ignoreCase = true)) {
++            throw IOException("The download is damaged")
++        }
++        if (!partial.renameTo(apk)) throw IOException("Can't save the download")
++        return apk
++    }
++
++    private fun open(url: String): HttpURLConnection {
++        val connection = URL(url).openConnection() as HttpURLConnection
++        connection.connectTimeout = TIMEOUT_MS
++        connection.readTimeout = TIMEOUT_MS
++        if (connection.responseCode != HttpURLConnection.HTTP_OK) {
++            connection.disconnect()
++            throw IOException("The server answered ${connection.responseCode}")
++        }
++        return connection
++    }
++}
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdateNotifications.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdateNotifications.kt
+new file mode 100644
+index 00000000..8c65ca83
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdateNotifications.kt
+@@ -0,0 +1,88 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.update
++
++import android.annotation.SuppressLint
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.content.Context
++import android.content.Intent
++import android.provider.Settings
++import androidx.core.app.NotificationCompat
++import androidx.core.app.NotificationManagerCompat
++import androidx.core.net.toUri
++import org.mozilla.fenix.R
++
++private const val CHANNEL_ID = "firefix_updates"
++private const val NOTIFICATION_ID = 162_001
++
++internal object UpdateNotifications {
++    fun showUpdated(context: Context) =
++        show(
++            context,
++            context.getString(R.string.firefix_update_done),
++            versionName(context),
++            context.packageManager.getLaunchIntentForPackage(context.packageName),
++        )
++
++    fun showConfirmationNeeded(context: Context, confirm: Intent) =
++        show(
++            context,
++            context.getString(R.string.firefix_update_ready),
++            context.getString(R.string.firefix_update_tap_to_install),
++            confirm,
++        )
++
++    fun showPermissionNeeded(context: Context, version: String) =
++        show(
++            context,
++            context.getString(R.string.firefix_update_available, version),
++            context.getString(R.string.firefix_update_permission),
++            permissionSettings(context),
++        )
++
++    fun showFailed(context: Context, reason: String) =
++        show(context, context.getString(R.string.firefix_update_failed), reason, null)
++
++    /** The screen where a person allows this app to install apps. */
++    fun permissionSettings(context: Context) =
++        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri())
++            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++
++    fun versionName(context: Context): String =
++        context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
++
++    @SuppressLint("MissingPermission", "NotifyUsage")
++    private fun show(context: Context, title: String, text: String, onTap: Intent?) {
++        val manager = NotificationManagerCompat.from(context)
++        if (!manager.areNotificationsEnabled()) return
++        manager.createNotificationChannel(
++            NotificationChannel(
++                CHANNEL_ID,
++                context.getString(R.string.firefix_update_channel),
++                NotificationManager.IMPORTANCE_DEFAULT,
++            )
++        )
++        val notification =
++            NotificationCompat.Builder(context, CHANNEL_ID)
++                .setSmallIcon(R.drawable.ic_status_logo)
++                .setContentTitle(title)
++                .setContentText(text)
++                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
++                .setAutoCancel(true)
++        if (onTap != null) {
++            notification.setContentIntent(
++                PendingIntent.getActivity(
++                    context,
++                    NOTIFICATION_ID,
++                    onTap,
++                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++                )
++            )
++        }
++        manager.notify(NOTIFICATION_ID, notification.build())
++    }
++}
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdatePreferences.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdatePreferences.kt
+new file mode 100644
+index 00000000..b31e65b8
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdatePreferences.kt
+@@ -0,0 +1,51 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.update
++
++import android.content.Context
++import android.util.AttributeSet
++import android.widget.Toast
++import androidx.annotation.Keep
++import androidx.preference.Preference
++import androidx.preference.SwitchPreferenceCompat
++import org.mozilla.fenix.R
++
++/** The switch for automatic updates. */
++@Keep
++internal class AutoUpdatePreference(context: Context, attrs: AttributeSet?) : SwitchPreferenceCompat(context, attrs) {
++    init {
++        isPersistent = false
++        isChecked = FirefixUpdates.isEnabled(context)
++    }
++
++    override fun onClick() {
++        super.onClick()
++        FirefixUpdates.setEnabled(context, isChecked)
++        if (isChecked) askForInstallPermission(context)
++    }
++}
++
++/** Shows the installed version, and checks for an update when tapped. */
++@Keep
++internal class CheckForUpdatePreference(context: Context, attrs: AttributeSet?) : Preference(context, attrs) {
++    init {
++        isPersistent = false
++        summary = context.getString(R.string.firefix_update_installed, UpdateNotifications.versionName(context))
++    }
++
++    override fun onClick() {
++        if (askForInstallPermission(context)) return
++        Toast.makeText(context, R.string.firefix_update_checking, Toast.LENGTH_SHORT).show()
++        FirefixUpdates.checkNow(context)
++    }
++}
++
++/** Opens the permission screen if Firefix isn't allowed to install apps yet. */
++private fun askForInstallPermission(context: Context): Boolean {
++    if (context.packageManager.canRequestPackageInstalls()) return false
++    Toast.makeText(context, R.string.firefix_update_permission, Toast.LENGTH_LONG).show()
++    context.startActivity(UpdateNotifications.permissionSettings(context))
++    return true
++}
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdateReceiver.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdateReceiver.kt
+new file mode 100644
+index 00000000..c75035fc
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdateReceiver.kt
+@@ -0,0 +1,61 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.update
++
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageInstaller
++import androidx.annotation.Keep
++import androidx.core.content.IntentCompat
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.ProcessLifecycleOwner
++
++/** Hears from Android how an update went. */
++@Keep
++internal class UpdateReceiver : BroadcastReceiver() {
++    override fun onReceive(context: Context, intent: Intent) {
++        when (intent.action) {
++            ACTION_INSTALL_STATUS -> onInstallStatus(context, intent)
++            Intent.ACTION_MY_PACKAGE_REPLACED -> onUpdated(context)
++        }
++    }
++
++    private fun onInstallStatus(context: Context, intent: Intent) {
++        when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
++            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
++                val confirm =
++                    IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java) ?: return
++                confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                if (ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
++                    context.startActivity(confirm)
++                } else {
++                    UpdateNotifications.showConfirmationNeeded(context, confirm)
++                }
++            }
++            // On success this app is replaced, and the new version reports it.
++            PackageInstaller.STATUS_SUCCESS,
++            PackageInstaller.STATUS_FAILURE_ABORTED -> Unit
++            else ->
++                UpdateNotifications.showFailed(
++                    context,
++                    intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty(),
++                )
++        }
++    }
++
++    private fun onUpdated(context: Context) {
++        FirefixUpdates.downloadsFolder(context).deleteRecursively()
++        FirefixUpdates.schedule(context)
++        if (FirefixUpdates.installingBuild(context) == FirefixUpdates.currentBuild(context)) {
++            FirefixUpdates.setInstallingBuild(context, 0)
++            UpdateNotifications.showUpdated(context)
++        }
++    }
++
++    companion object {
++        const val ACTION_INSTALL_STATUS = "org.mozilla.fenix.update.INSTALL_STATUS"
++    }
++}
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdateWorker.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdateWorker.kt
+new file mode 100644
+index 00000000..618723c2
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/update/UpdateWorker.kt
+@@ -0,0 +1,122 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.update
++
++import android.app.PendingIntent
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageInstaller
++import android.os.Build
++import android.widget.Toast
++import androidx.annotation.Keep
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.ProcessLifecycleOwner
++import androidx.work.CoroutineWorker
++import androidx.work.WorkerParameters
++import java.io.File
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withContext
++import mozilla.components.concept.engine.mediasession.MediaSession
++import mozilla.components.support.base.log.logger.Logger
++import org.mozilla.fenix.R
++import org.mozilla.fenix.ext.components
++import org.mozilla.fenix.tabstray.ext.isActiveDownload
++
++/** Checks for a newer Firefix, downloads it, and installs it once Firefix isn't being used. */
++@Keep
++internal class UpdateWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
++    private val logger = Logger("FirefixUpdate")
++    private val isManual = inputData.getBoolean(KEY_MANUAL, false)
++
++    @Suppress("TooGenericExceptionCaught")
++    override suspend fun doWork(): Result {
++        if (!isManual && !FirefixUpdates.isEnabled(applicationContext)) return Result.success()
++        return try {
++            lock.withLock { withContext(Dispatchers.IO) { update() } }
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            logger.error("Update failed", e)
++            toast(applicationContext.getString(R.string.firefix_update_check_failed, e.message.orEmpty()))
++            Result.success() // The next regular check tries again.
++        }
++    }
++
++    private suspend fun update(): Result {
++        val context = applicationContext
++        val release = Releases.newest(context.getString(R.string.firefix_update_repository))
++        if (release == null || release.build <= FirefixUpdates.currentBuild(context)) {
++            FirefixUpdates.downloadsFolder(context).deleteRecursively()
++            toast(context.getString(R.string.firefix_update_none))
++            return Result.success()
++        }
++        if (!context.packageManager.canRequestPackageInstalls()) {
++            UpdateNotifications.showPermissionNeeded(context, release.name)
++            return Result.success()
++        }
++
++        toast(context.getString(R.string.firefix_update_downloading, release.name))
++        val apk = Releases.download(release, FirefixUpdates.downloadsFolder(context))
++        if (!isManual && isFirefixBusy()) return Result.retry()
++        install(apk, release.build)
++        return Result.success()
++    }
++
++    /** Whether an update, which closes Firefix, would interrupt something. */
++    private suspend fun isFirefixBusy(): Boolean =
++        withContext(Dispatchers.Main) {
++            val state = applicationContext.components.core.store.state
++            ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
++                (state.tabs + state.customTabs).any {
++                    it.mediaSessionState?.playbackState == MediaSession.PlaybackState.PLAYING
++                } ||
++                state.downloads.values.any { it.isActiveDownload() }
++        }
++
++    /** Hands the APK to Android, which only accepts it if it has the same signature as this app. */
++    private fun install(apk: File, build: Int) {
++        val context = applicationContext
++        val installer = context.packageManager.packageInstaller
++        installer.mySessions.forEach { runCatching { installer.abandonSession(it.sessionId) } }
++
++        val params =
++            PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
++                setAppPackageName(context.packageName)
++                setSize(apk.length())
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                    setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
++                }
++            }
++        val sessionId = installer.createSession(params)
++        installer.openSession(sessionId).use { session ->
++            session.openWrite("firefix.apk", 0, apk.length()).use { output ->
++                apk.inputStream().use { it.copyTo(output) }
++                session.fsync(output)
++            }
++            FirefixUpdates.setInstallingBuild(context, build)
++            // Android adds the result to this intent, so it can't be immutable.
++            val mutable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
++            val intent = Intent(context, UpdateReceiver::class.java).setAction(UpdateReceiver.ACTION_INSTALL_STATUS)
++            session.commit(
++                PendingIntent.getBroadcast(context, sessionId, intent, PendingIntent.FLAG_UPDATE_CURRENT or mutable)
++                    .intentSender
++            )
++        }
++    }
++
++    /** Shows [message] if the person asked for this check. */
++    private suspend fun toast(message: String) {
++        if (!isManual) return
++        withContext(Dispatchers.Main) { Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show() }
++    }
++
++    companion object {
++        const val KEY_MANUAL = "manual"
++        private val lock = Mutex()
++    }
++}
+diff --git a/mobile/android/fenix/app/src/main/res/values/firefix_update.xml b/mobile/android/fenix/app/src/main/res/values/firefix_update.xml
+new file mode 100644
+index 00000000..1813f305
+--- /dev/null
++++ b/mobile/android/fenix/app/src/main/res/values/firefix_update.xml
+@@ -0,0 +1,29 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<resources>
++    <!-- Release builds replace these two. Build 0 never updates itself. -->
++    <integer name="firefix_build">0</integer>
++    <string name="firefix_update_repository" translatable="false">owner/repository</string>
++
++    <string name="firefix_update_auto" translatable="false">Update automatically</string>
++    <string name="firefix_update_auto_summary" translatable="false">Downloads on Wi-Fi and installs when you’re not using the app</string>
++    <string name="firefix_update_check" translatable="false">Check for update</string>
++    <!-- %1$s is a version, such as 162.0.2-10. -->
++    <string name="firefix_update_installed" translatable="false">Installed: %1$s</string>
++    <string name="firefix_update_checking" translatable="false">Checking for an update…</string>
++    <string name="firefix_update_none" translatable="false">You have the latest version</string>
++    <!-- %1$s is a version. -->
++    <string name="firefix_update_downloading" translatable="false">Downloading %1$s. The app will close to install it.</string>
++    <!-- %1$s is a technical reason. -->
++    <string name="firefix_update_check_failed" translatable="false">Couldn’t update. %1$s</string>
++    <string name="firefix_update_channel" translatable="false">App updates</string>
++    <string name="firefix_update_done" translatable="false">Update installed</string>
++    <string name="firefix_update_ready" translatable="false">An update is ready</string>
++    <string name="firefix_update_tap_to_install" translatable="false">Tap to install it</string>
++    <!-- %1$s is a version. -->
++    <string name="firefix_update_available" translatable="false">Version %1$s is available</string>
++    <string name="firefix_update_permission" translatable="false">Allow this app to install apps so it can update itself</string>
++    <string name="firefix_update_failed" translatable="false">The update didn’t install</string>
++</resources>
+diff --git a/mobile/android/fenix/app/src/main/res/xml/preferences.xml b/mobile/android/fenix/app/src/main/res/xml/preferences.xml
+index b18591d1..e5142869 100644
+--- a/mobile/android/fenix/app/src/main/res/xml/preferences.xml
++++ b/mobile/android/fenix/app/src/main/res/xml/preferences.xml
+@@ -251,6 +251,17 @@
+         android:title="@string/preferences_category_about"
+         app:iconSpaceReserved="false"
+         android:layout="@layout/preference_category_no_icon_style">
++        <org.mozilla.fenix.update.AutoUpdatePreference
++            android:key="firefix_auto_update"
++            app:iconSpaceReserved="false"
++            android:summary="@string/firefix_update_auto_summary"
++            android:title="@string/firefix_update_auto" />
++
++        <org.mozilla.fenix.update.CheckForUpdatePreference
++            android:key="firefix_check_for_update"
++            app:iconSpaceReserved="false"
++            android:title="@string/firefix_update_check" />
++
+         <androidx.preference.Preference
+             android:key="@string/pref_key_rate"
+             app:iconSpaceReserved="false"

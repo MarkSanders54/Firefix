@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Apply the patches and this app's own identity to a Firefox checkout.
-# Usage: scripts/prepare.sh path/to/firefox
+# Usage: BUILD_NUMBER=12 scripts/prepare.sh path/to/firefox
+# Without BUILD_NUMBER, the app never updates itself.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$(cd "$1" && pwd)"
@@ -18,10 +19,11 @@ done
 cp -r "$ROOT/branding/res/." "$SRC/mobile/android/fenix/app/src/release/res/"
 rm -f "$SRC/mobile/android/fenix/.adjust_token"
 
-python3 - "$SRC/mobile/android/fenix/app" "$APP_NAME" "$APP_ID" <<'PY'
+python3 - "$SRC/mobile/android/fenix/app" "$APP_NAME" "$APP_ID" "$UPDATE_REPOSITORY" "${BUILD_NUMBER:-0}" <<'PY'
 import pathlib, re, sys
 
 app, name, app_id = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+repository, build = sys.argv[4], int(sys.argv[5])
 base, suffix = app_id.rsplit(".", 1)
 
 
@@ -56,5 +58,13 @@ shortcuts = release / "res/xml/shortcuts.xml"
 text = shortcuts.read_text()
 assert 'targetPackage="org.mozilla.firefox"' in text
 shortcuts.write_text(text.replace('targetPackage="org.mozilla.firefox"', f'targetPackage="{app_id}"'))
-print(f"Prepared {name} ({app_id})")
+(release / "res/values/firefix_build.xml").write_text(
+    f"""<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <integer name="firefix_build">{build}</integer>
+    <string name="firefix_update_repository" translatable="false">{repository}</string>
+</resources>
+"""
+)
+print(f"Prepared {name} ({app_id}), build {build}, updates from {repository}")
 PY

@@ -6,6 +6,7 @@ Browser tweaks: a small set of patches on top of Firefox for Android, built auto
 - **Back leaves the new-tab screen.** With tabs open, back returns to the tab you were viewing.
 - **No download dot.** Finished downloads don't add a dot to the menu.
 - **Bookmark files.** The bookmarks menu can import from and export to a standard HTML bookmarks file.
+- **Automatic updates.** Firefix checks this repository twice a day, downloads new releases on Wi-Fi and installs them when it isn't in use. **Settings > Update automatically** turns this off. It only works while the repository is public.
 
 GitHub checks daily for a new Firefox release, reapplies `patches/`, and publishes a signed ARM64 APK under Releases. If an update can't be built, it opens an issue. While the repository is private, it opens an issue about the new release instead of building it, unless `BUILD_WHEN_PRIVATE` in `config.env` is `true`.
 

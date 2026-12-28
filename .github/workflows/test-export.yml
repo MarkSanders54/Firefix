@@ -67,7 +67,7 @@ jobs:
           retention-days: 2
 
   test:
-    name: test-${{ matrix.api }}
+    name: test-${{ matrix.id }}
     needs: build
     if: always() && needs.build.result != 'failure'
     runs-on: ubuntu-latest
@@ -75,7 +75,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: ["33", "36"]
+        include:
+          - { id: a, api: "33", gpu: "guest" }
+          - { id: b, api: "33", gpu: "swiftshader_indirect -feature -Vulkan" }
+          - { id: c, api: "30", gpu: "swiftshader_indirect" }
+          - { id: d, api: "34", gpu: "lavapipe" }
     steps:
       - uses: actions/checkout@v4
       - env:
@@ -96,7 +100,7 @@ jobs:
           export ANDROID_AVD_HOME="$HOME/avd"; mkdir -p "$ANDROID_AVD_HOME"
           (yes || true) | sdkmanager --install emulator platform-tools "system-images;android-${{ matrix.api }};google_apis;x86_64" >/dev/null
           echo no | avdmanager create avd -n t -k "system-images;android-${{ matrix.api }};google_apis;x86_64" -d pixel_6
-          emulator -avd t -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -memory 4096 >emu.log 2>&1 &
+          emulator -avd t -no-window -no-audio -no-boot-anim -gpu ${{ matrix.gpu }} -memory 4096 >emu.log 2>&1 && echo EMU-EXIT-0 >>emu.log || echo "EMU-EXIT $?" >>emu.log &
           timeout 400 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { tail -30 emu.log; exit 1; }
           sleep 15
-          python3 test/back.py app.apk || { adb devices; free -m; tail -40 emu.log; exit 1; }
+          python3 test/back.py app.apk || { adb devices; free -m; tail -12 emu.log; exit 1; }

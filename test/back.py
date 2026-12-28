@@ -78,6 +78,8 @@ def back(label):
 
 
 def check(name, ok):
+    if "emulator" not in adb("devices"):
+        sys.exit("EMULATOR DIED")
     print("CHECK", name, "PASS" if ok else "FAIL", flush=True)
     results.append(ok)
 

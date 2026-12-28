@@ -106,7 +106,7 @@ jobs:
           MOZ_BUILD_DATE="$(date -u +%Y%m%d%H%M%S)"
           export MOZ_BUILD_DATE
           ./mach build
-          ./mach gradle fenix:assembleRelease -PdisableDebugSigning -PversionName="$VERSION-$GITHUB_RUN_NUMBER"
+          ./mach gradle fenix:assembleRelease -PdisableDebugSigning
 
       - name: Collect the unsigned APK
         run: |
@@ -158,7 +158,9 @@ jobs:
           "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-pass pass:android "$apk"
           rm -f "$key"
           "$tools/apksigner" verify --print-certs "$apk"
-          "$tools/aapt2" dump badging "$apk" | grep -E "^package|application-label:"
+          "$tools/aapt2" dump badging "$apk" > badging.txt
+          grep -E "^package|application-label:" badging.txt
+          grep -q "versionName='$VERSION-$GITHUB_RUN_NUMBER'" badging.txt
           gh release create "v$VERSION-$GITHUB_RUN_NUMBER" "$apk" --target "$GITHUB_SHA" \
             --title "$APP_NAME $VERSION" \
             --notes "Built from Mozilla's $TAG with the patches in this repository. Not an official Mozilla build."

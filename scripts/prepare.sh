@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Apply the patches and this app's own identity to a Firefox checkout.
-# Usage: BUILD_NUMBER=12 scripts/prepare.sh path/to/firefox
+# Usage: VERSION=162.0.2 BUILD_NUMBER=12 scripts/prepare.sh path/to/firefox
 # Without BUILD_NUMBER, the app never updates itself.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,11 +19,12 @@ done
 cp -r "$ROOT/branding/res/." "$SRC/mobile/android/fenix/app/src/release/res/"
 rm -f "$SRC/mobile/android/fenix/.adjust_token"
 
-python3 - "$SRC/mobile/android/fenix/app" "$APP_NAME" "$APP_ID" "$UPDATE_REPOSITORY" "${BUILD_NUMBER:-0}" <<'PY'
+python3 - "$SRC/mobile/android/fenix/app" "$APP_NAME" "$APP_ID" "$UPDATE_REPOSITORY" "${BUILD_NUMBER:-0}" "${VERSION:-0}" <<'PY'
 import pathlib, re, sys
 
 app, name, app_id = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 repository, build = sys.argv[4], int(sys.argv[5])
+version = f"{sys.argv[6]}-{build}"
 base, suffix = app_id.rsplit(".", 1)
 
 
@@ -42,6 +43,8 @@ edit(
     (r'applicationId "org\.mozilla"', f'applicationId "{base}"', 1),
     (r'applicationIdSuffix "\.firefox"', f'applicationIdSuffix ".{suffix}"', 1),
     (r'deepLinkSchemeValue = "fenix"', f'deepLinkSchemeValue = "{suffix}"', 1),
+    # Match the release name. Mozilla's build ignores -PversionName here.
+    (r'"\$\{Config\.releaseVersionName\(project\)\}"', f'"{version}"', 1),
     # Builds of a modified browser should not report into Mozilla's data.
     (r"'CRASH_REPORTING', 'true'", "'CRASH_REPORTING', 'false'", 1),
     (r"'TELEMETRY', 'true'", "'TELEMETRY', 'false'", 1),
@@ -66,5 +69,5 @@ shortcuts.write_text(text.replace('targetPackage="org.mozilla.firefox"', f'targe
 </resources>
 """
 )
-print(f"Prepared {name} ({app_id}), build {build}, updates from {repository}")
+print(f"Prepared {name} ({app_id}) {version}, updates from {repository}")
 PY

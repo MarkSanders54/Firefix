@@ -7,7 +7,7 @@ Browser tweaks: a small set of patches on top of Firefox for Android, built auto
 - **No download dot.** Finished downloads don't add a dot to the menu.
 - **Bookmark files.** The bookmarks menu can import from and export to a standard HTML bookmarks file.
 
-GitHub checks daily for a new Firefox release, reapplies `patches/`, and publishes a signed ARM64 APK under Releases. If an update can't be built, it opens an issue.
+GitHub checks daily for a new Firefox release, reapplies `patches/`, and publishes a signed ARM64 APK under Releases. If an update can't be built, it opens an issue. While the repository is private, it opens an issue about the new release instead of building it, unless `BUILD_WHEN_PRIVATE` in `config.env` is `true`.
 
 Signing uses the `SIGNING_KEY` repository secret: a base64-encoded PKCS12 keystore. Never commit the key.
 

@@ -19,29 +19,45 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
     outputs:
-      tag: ${{ steps.find.outputs.tag }}
-      version: ${{ steps.find.outputs.version }}
-      build: ${{ steps.find.outputs.build }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      private: ${{ steps.plan.outputs.private }}
+      action: ${{ steps.plan.outputs.action }}
     steps:
       - uses: actions/checkout@v4
-      - id: find
+      - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="$(./scripts/latest-tag.sh)"
-          [ -n "$tag" ]
-          version="$(sed -E 's/^FIREFOX(-ANDROID)?_(.*)_RELEASE$/\2/; s/_/./g' <<<"$tag")"
-          build=true
-          if [ "$GITHUB_EVENT_NAME" = schedule ] &&
-             gh release list --limit 100 --json tagName --jq '.[].tagName' | grep -qE "^v${version//./\\.}-"; then
-            build=false
+          ./scripts/plan.sh > plan.txt
+          tee -a "$GITHUB_OUTPUT" < plan.txt
+
+  notify:
+    needs: check
+    if: needs.check.outputs.action == 'notify'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          title="Firefox $VERSION is out"
+          known="$(gh api "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" --jq '.[].title')"
+          if ! grep -qxF "$title" <<<"$known"; then
+            body="Your browser is missing this update's fixes until you build it. Make the repository public, open the Actions tab, choose Build APK, and tap Run workflow. When it finishes, install the new APK from Releases and make the repository private again."
+            gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$title" -f body="$body" --jq .html_url
           fi
-          printf 'tag=%s\nversion=%s\nbuild=%s\n' "$tag" "$version" "$build" | tee -a "$GITHUB_OUTPUT"
 
   build:
     needs: check
-    if: needs.check.outputs.build == 'true'
+    if: needs.check.outputs.action == 'build'
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
@@ -79,7 +95,8 @@ jobs:
       - name: Build
         working-directory: ${{ runner.temp }}/firefox
         env:
-          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx8g -Dorg.gradle.workers.max=2
+          # Private repositories get a machine with half the memory.
+          GRADLE_OPTS: ${{ needs.check.outputs.private == 'true' && '-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.workers.max=1' || '-Dorg.gradle.jvmargs=-Xmx8g -Dorg.gradle.workers.max=2' }}
         run: |
           MOZ_BUILD_DATE="$(date -u +%Y%m%d%H%M%S)"
           export MOZ_BUILD_DATE
